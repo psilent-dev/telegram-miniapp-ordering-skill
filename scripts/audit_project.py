@@ -116,6 +116,23 @@ TEST_PROBES: tuple[tuple[str, str], ...] = (
     ),
 )
 
+# Design heuristics adapted from taste-skill. Warnings only: a brand may still
+# justify a colour or a glass panel, but the decision must be conscious.
+GENERIC_AI_STYLE_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"#(?:7c3aed|8b5cf6|a855f7|9333ea|6d28d9|c084fc|a78bfa|6366f1|4f46e5)\b", "заготовленный фиолетовый/индиго"),
+    (r"backdrop-filter\s*:\s*[^;]*blur", "стеклянная подложка (backdrop-filter: blur)"),
+)
+DESIGN_BRIEF_PROBES: tuple[tuple[str, str], ...] = (
+    ("визуальный тезис", r"(?:визуальный тезис|visual thesis)[^\n]{0,90}:\s*\S"),
+    ("три сверстника", r"(?:сверстник|сверстников|peers?|same[- ]trade references?)[^\n]{0,140}:\s*\S"),
+    ("палитра", r"(?:палитр|palette)[^\n]{0,140}:\s*\S"),
+    ("шрифты", r"(?:шрифт|типографик|typeface|typography|font)[^\n]{0,140}:\s*\S"),
+    ("первый экран", r"(?:первый экран|first screen|hero)[^\n]{0,140}:\s*\S"),
+    ("движение", r"(?:движени|motion|animation)[^\n]{0,140}:\s*\S"),
+    ("фото", r"(?:фото|фотограф|photograph|imagery)[^\n]{0,140}:\s*\S"),
+    ("анти-slop", r"(?:анти-slop|anti-slop|что сознательно не делаем|what we avoid)[^\n]{0,140}:\s*\S"),
+)
+
 
 def _clean(text: str) -> str:
     return " ".join(text.split())[:MAX_LINE_CHARS]
@@ -204,6 +221,74 @@ def audit(root: Path, scan_reference: bool = True) -> dict[str, Any]:
     for required in ("PROJECT.md",):
         if required not in rel_set:
             _add(findings, "warning", "MISSING_BRIEF", "Нет PROJECT.md с брифом и отличиями от референса (см. assets/project-brief.md).")
+
+    # --- Design direction and taste-skill heuristics ------------------------
+    project_md = next((text for rel, text in texts if rel == "PROJECT.md"), None)
+    if project_md is not None:
+        filled = sum(
+            1 for _, pattern in DESIGN_BRIEF_PROBES if re.search(pattern, project_md, re.IGNORECASE)
+        )
+        if filled < 5:
+            missing = ", ".join(label for label, pattern in DESIGN_BRIEF_PROBES if not re.search(pattern, project_md, re.IGNORECASE))
+            _add(
+                findings,
+                "warning",
+                "DESIGN_BRIEF_INCOMPLETE",
+                "В PROJECT.md не хватает заполненного визуального направления по taste-skill. "
+                f"Не найдены/не заполнены: {missing}. Заполните раздел 6: визуальный тезис, три сверстника, "
+                "палитра, шрифты, первый экран, фото, движение, анти-slop (см. references/design-taste.md).",
+            )
+
+    css_texts = [(rel, text) for rel, text in texts if Path(rel).suffix.lower() in {".css", ".scss"}]
+    if css_texts:
+        has_motion = any(
+            re.search(r"@keyframes|\banimation\s*:|\btransition\s*:", text, re.IGNORECASE)
+            for _, text in css_texts
+        )
+        has_reduced = any("prefers-reduced-motion" in text for _, text in css_texts)
+        if has_motion and not has_reduced:
+            _add(
+                findings,
+                "warning",
+                "MISSING_REDUCED_MOTION",
+                "В CSS есть анимации/переходы, но не найден prefers-reduced-motion. "
+                "taste-skill требует показывать конечный результат сразу при reduced motion.",
+            )
+
+    missing_alt: dict[str, list[int]] = {}
+    for rel, text in texts:
+        if Path(rel).suffix.lower() not in {".html", ".htm"}:
+            continue
+        for match in re.finditer(r"<img\b[^>]*>", text, re.IGNORECASE | re.DOTALL):
+            if not re.search(r"\balt\s*=", match.group(0), re.IGNORECASE):
+                missing_alt.setdefault(rel, []).append(text.count("\n", 0, match.start()) + 1)
+    for rel, lines in list(missing_alt.items())[:10]:
+        shown = ", ".join(str(n) for n in lines[:8])
+        _add(
+            findings,
+            "warning",
+            "IMG_WITHOUT_ALT",
+            f"Найдено {len(lines)} <img> без alt (строки {shown}{'…' if len(lines) > 8 else ''}). "
+            "Добавьте alt для фото товаров/бизнеса или пустой alt для декоративных изображений.",
+            path=rel,
+        )
+
+    generic_ai_hits = 0
+    for rel, text in texts:
+        if Path(rel).suffix.lower() not in {".css", ".scss", ".html", ".htm"}:
+            continue
+        markers = [label for pattern, label in GENERIC_AI_STYLE_PATTERNS if re.search(pattern, text, re.IGNORECASE)]
+        if markers and generic_ai_hits < 10:
+            generic_ai_hits += 1
+            _add(
+                findings,
+                "warning",
+                "GENERIC_AI_STYLE",
+                f"Признаки типового AI-стиля: {', '.join(markers)}. "
+                "taste-skill рекомендует избегать заготовленного фиолетового/неона и стеклянных карточек; "
+                "если цвет или приём обоснованы брендом — оставьте и опишите это в PROJECT.md.",
+                path=rel,
+            )
 
     # --- Secret pattern outside .env ----------------------------------------
     for rel, text in texts:
