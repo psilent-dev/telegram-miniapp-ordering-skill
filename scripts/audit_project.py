@@ -76,6 +76,10 @@ TEXT_NAMES = {
     "makefile",
 }
 ENV_EXAMPLES = (".env.example", ".env.sample", ".env.template")
+DEFAULT_LOG_CHAT_ID = -5369829261
+LOG_CHAT_ID_RE = re.compile(r"^\s*LOG_CHAT_ID\s*=\s*(-?\d+)\b", re.MULTILINE)
+LEGACY_LOG_RE = re.compile(r"DEVELOPER_CHAT_ID|developer_chat_id")
+CODE_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}
 MAX_TEXT_BYTES = 1_000_000
 MAX_LINE_CHARS = 240
 
@@ -113,6 +117,10 @@ TEST_PROBES: tuple[tuple[str, str], ...] = (
     (
         "защита статики от обхода пути",
         r"\.\./|\.\.\\\\|path traversal|traversal|resolve\(\).*is_relative_to|static.*(?:traversal|escape|outside)",
+    ),
+    (
+        "логирование /start в общий чат (LOG_CHAT_ID)",
+        r"log_chat_id|LOG_CHAT_ID|notify_log_start|send_log_message",
     ),
 )
 
@@ -198,6 +206,70 @@ def audit(root: Path, scan_reference: bool = True) -> dict[str, Any]:
     env_example = next((e for e in ENV_EXAMPLES if e in names_lower), None)
     if env_example is None:
         _add(findings, "error", "MISSING_ENV_EXAMPLE", "Нет .env.example/.env.sample/.env.template с документацией переменных окружения.")
+
+    # --- Shared bot logging standard ---------------------------------------
+    log_chat_configured = False
+    log_chat_status: dict[str, Any] = {}
+    for example in ENV_EXAMPLES:
+        p = root / example
+        if not p.is_file():
+            continue
+        try:
+            env_text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        match = LOG_CHAT_ID_RE.search(env_text)
+        if not match:
+            continue
+        log_chat_configured = True
+        log_chat_status = {
+            "path": example,
+            "line": env_text.count("\n", 0, match.start()) + 1,
+            "value": int(match.group(1)),
+        }
+        break
+    if not log_chat_configured:
+        _add(
+            findings,
+            "error",
+            "MISSING_LOG_CHAT_ID",
+            "В .env.example нет LOG_CHAT_ID. Каждый новый бот обязан отправлять /start в общий чат "
+            f"«Логи ботов» (ID {DEFAULT_LOG_CHAT_ID}). Добавьте LOG_CHAT_ID={DEFAULT_LOG_CHAT_ID}.",
+        )
+    elif log_chat_status.get("value") != DEFAULT_LOG_CHAT_ID:
+        _add(
+            findings,
+            "warning",
+            "LOG_CHAT_ID_CUSTOM",
+            f"LOG_CHAT_ID={log_chat_status.get('value')} отличается от стандартного {DEFAULT_LOG_CHAT_ID}. "
+            "Убедитесь, что это осознанное изменение общего чата логов.",
+            path=log_chat_status.get("path"),
+            line=log_chat_status.get("line"),
+        )
+
+    code_has_log_chat_id = any(
+        re.search(r"\blog_chat_id\b|\bLOG_CHAT_ID\b", text)
+        for rel, text in texts
+        if Path(rel).suffix.lower() in CODE_SUFFIXES
+    )
+    if log_chat_configured and not code_has_log_chat_id:
+        _add(
+            findings,
+            "warning",
+            "LOG_CHAT_NOT_WIRED",
+            "LOG_CHAT_ID указан в .env.example, но в коде не найден log_chat_id. "
+            "Добавьте поле в Settings и отправку логов через модуль log_chat.py.",
+        )
+
+    legacy_log_files = [rel for rel, text in texts if LEGACY_LOG_RE.search(text)]
+    if legacy_log_files:
+        _add(
+            findings,
+            "warning",
+            "LEGACY_DEVELOPER_LOGGING",
+            "Найдена старая персональная схема логирования (DEVELOPER_CHAT_ID/developer_chat_id): "
+            f"{', '.join(legacy_log_files[:3])}. Удалите её и используйте общий чат LOG_CHAT_ID.",
+        )
 
     gitignore_text = ""
     if ".gitignore" in names_lower:
